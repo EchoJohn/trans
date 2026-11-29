@@ -219,3 +219,69 @@ async def test_m3_rclone_resolver_mocked() -> None:
     assert res.files[0].rclone_spec == "gdrive:sub/data.parquet"
     assert res.files[0].rclone_extra_args == ["--drive-root-folder-id", "1FolderIdXYZ"]
     assert res.files[0].sha256 == "a" * 64
+
+
+async def test_m3_rclone_bundle_batch_copy(tmp_path: Path) -> None:
+    """Verify rclone bundle downloads multiple small files in a single batch `rclone copy` call."""
+    from trans.agent.prefetcher import Prefetcher
+    from trans.agent.resolvers.base import ResolvedFile, ResolvedSource
+    from trans.agent.state import AgentStore, build_manifest
+
+    cfg = AgentConfig(data_dir=tmp_path / "agent_data")
+    store = AgentStore(cfg.db_path, cfg.buffer_dir)
+    f1 = b"print('a')\n"
+    f2 = b"print('bb')\n"
+    resolved = ResolvedSource(
+        source_type="rclone",
+        files=[
+            ResolvedFile(
+                rel_path="repo/a.py",
+                size=len(f1),
+                backend="rclone",
+                sha256=hashlib.sha256(f1).hexdigest(),
+                rclone_spec="gdrive:repo/a.py",
+                rclone_extra_args=["--drive-root-folder-id", "1FolderIdXYZ"],
+            ),
+            ResolvedFile(
+                rel_path="repo/sub/b.py",
+                size=len(f2),
+                backend="rclone",
+                sha256=hashlib.sha256(f2).hexdigest(),
+                rclone_spec="gdrive:repo/sub/b.py",
+                rclone_extra_args=["--drive-root-folder-id", "1FolderIdXYZ"],
+            ),
+        ],
+    )
+    store.create_job("job_rc", "gdrive://1FolderIdXYZ", chunk_size=65536)
+    manifest = build_manifest("job_rc", "gdrive://1FolderIdXYZ", resolved, chunk_size=65536)
+    store.populate_resolved_job("job_rc", resolved, manifest)
+
+    captured_cmds: list[tuple[str, ...]] = []
+
+    async def fake_exec(*cmd: str, **kwargs: object):
+        captured_cmds.append(cmd)
+        # Write expected files into destination directory (last arg of rclone copy)
+        dest_dir = Path(cmd[-1])
+        (dest_dir / "repo").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "repo" / "a.py").write_bytes(f1)
+        (dest_dir / "repo" / "sub").mkdir(parents=True, exist_ok=True)
+        (dest_dir / "repo" / "sub" / "b.py").write_bytes(f2)
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    try:
+        async with httpx.AsyncClient() as client:
+            pf = Prefetcher(cfg, store, client)
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                digest = await pf.fetch_chunk("job_rc", -1, 0)
+        assert len(captured_cmds) == 1
+        assert captured_cmds[0][1] == "copy"
+        assert "--files-from-raw" in captured_cmds[0]
+        assert captured_cmds[0][-2] == "gdrive:"
+        assert digest == hashlib.sha256(f1 + f2).hexdigest()
+        assert store.chunk_path("job_rc", -1, 0).read_bytes() == f1 + f2
+    finally:
+        store.close()
+

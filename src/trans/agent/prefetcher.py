@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import random
+import shutil
+import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -234,6 +236,106 @@ class Prefetcher:
             )
         return hasher.hexdigest()
 
+    @staticmethod
+    def _derive_rclone_base(rf: ResolvedFile) -> str | None:
+        """Derive the rclone base spec from rclone_spec and rel_path for batch `rclone copy`."""
+        if not rf.rclone_spec:
+            return None
+        spec = rf.rclone_spec
+        rel = rf.rel_path
+        if spec.endswith("/" + rel):
+            return spec[: -(len(rel) + 1)]
+        if spec.endswith(":" + rel):
+            return spec[: -len(rel)]
+        return None
+
+    async def _stage_rclone_bundle_files(
+        self,
+        job_id: str,
+        rclone_items: list[tuple[BundleEntry, ResolvedFile]],
+        stage_root: Path,
+    ) -> dict[int, Path]:
+        """Batch-download rclone bundle files with concurrent `rclone copy --files-from-raw`."""
+        groups: dict[tuple[str, tuple[str, ...]], list[tuple[BundleEntry, ResolvedFile]]] = {}
+        fallback_items: list[tuple[BundleEntry, ResolvedFile]] = []
+        for entry, rf in rclone_items:
+            base = self._derive_rclone_base(rf)
+            if base is None:
+                fallback_items.append((entry, rf))
+            else:
+                key = (base, tuple(rf.rclone_extra_args))
+                groups.setdefault(key, []).append((entry, rf))
+
+        staged: dict[int, Path] = {}
+        stage_root.mkdir(parents=True, exist_ok=True)
+
+        for idx, ((base_spec, extra_args), group) in enumerate(groups.items()):
+            grp_dir = stage_root / f"grp_{idx}"
+            grp_dir.mkdir(parents=True, exist_ok=True)
+            list_file = stage_root / f"files_{idx}.txt"
+            list_file.write_text(
+                "\n".join(rf.rel_path for _, rf in group) + "\n",
+                encoding="utf-8",
+            )
+            cmd = [
+                self.config.rclone_bin,
+                "copy",
+                "--files-from-raw",
+                str(list_file),
+                "--transfers",
+                "16",
+                "--checkers",
+                "16",
+            ]
+            if len(group) >= 20:
+                cmd.extend(["--fast-list", "--no-traverse=false"])
+            cmd.extend([*extra_args, base_spec, str(grp_dir)])
+
+            logger.info(
+                "Batch-downloading %d rclone bundle files for job %s via rclone copy",
+                len(group),
+                job_id,
+            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise PermanentFetchError(
+                    f"rclone binary not found: {self.config.rclone_bin}"
+                ) from exc
+
+            try:
+                _stdout, stderr = await proc.communicate()
+            except asyncio.CancelledError:
+                proc.kill()
+                await proc.wait()
+                raise
+
+            if proc.returncode != 0:
+                raise TransientFetchError(
+                    f"rclone copy failed for bundle (rc={proc.returncode}): "
+                    f"{stderr.decode(errors='replace').strip()[:400]}"
+                )
+
+            for entry, rf in group:
+                local_path = grp_dir / Path(*rf.rel_path.split("/"))
+                if not local_path.exists():
+                    raise TransientFetchError(
+                        f"rclone copy did not produce expected bundle file: {rf.rel_path}"
+                    )
+                staged[entry.file_idx] = local_path
+
+        # Fallback for any rclone entry whose base couldn't be derived
+        for entry, rf in fallback_items:
+            local_path = stage_root / f"single_{entry.file_idx}.bin"
+            await self._fetch_rclone_range(rf, 0, entry.length, local_path)
+            staged[entry.file_idx] = local_path
+
+        return staged
+
     async def _fetch_bundle(
         self,
         job_id: str,
@@ -241,79 +343,115 @@ class Prefetcher:
         dest_part: Path,
         expected_total: int,
     ) -> str:
-        bundle_hasher = hashlib.sha256()
-        total_written = 0
-        with dest_part.open("wb") as out:
-            for entry in entries:
-                if entry.length == 0:
-                    continue
-                rf = self.store.get_file_meta(job_id, entry.file_idx)
-                if not rf:
-                    raise PermanentFetchError(f"Missing file meta {job_id}/{entry.file_idx}")
-                file_hasher = hashlib.sha256()
-                file_written = 0
+        # Resolve file metadata upfront and batch-fetch rclone files concurrently
+        meta_by_idx: dict[int, ResolvedFile] = {}
+        rclone_items: list[tuple[BundleEntry, ResolvedFile]] = []
+        for entry in entries:
+            if entry.length == 0:
+                continue
+            rf = self.store.get_file_meta(job_id, entry.file_idx)
+            if not rf:
+                raise PermanentFetchError(f"Missing file meta {job_id}/{entry.file_idx}")
+            meta_by_idx[entry.file_idx] = rf
+            if rf.backend == "rclone":
+                rclone_items.append((entry, rf))
 
-                if rf.backend == "rclone":
-                    assert rf.rclone_spec is not None
-                    cmd = [self.config.rclone_bin, "cat", *rf.rclone_extra_args, rf.rclone_spec]
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                    )
-                    assert proc.stdout is not None and proc.stderr is not None
-                    while True:
-                        block = await proc.stdout.read(STREAM_BLOCK_SIZE)
-                        if not block:
-                            break
-                        out.write(block)
-                        bundle_hasher.update(block)
-                        file_hasher.update(block)
-                        file_written += len(block)
-                    stderr_bytes = await proc.stderr.read()
-                    rc = await proc.wait()
-                    if rc != 0:
-                        raise TransientFetchError(
-                            f"rclone cat failed for bundle file {rf.rel_path}: "
-                            f"{stderr_bytes.decode(errors='replace').strip()}"
-                        )
-                else:
-                    assert rf.url is not None
-                    try:
-                        async with self.http_client.stream(
-                            "GET", rf.url, headers=dict(rf.headers), follow_redirects=True
-                        ) as resp:
-                            if resp.status_code in (401, 403, 404, 410):
-                                raise PermanentFetchError(
-                                    f"Origin returned HTTP {resp.status_code} for {rf.rel_path}"
-                                )
-                            if resp.status_code >= 400:
-                                raise TransientFetchError(
-                                    f"Origin returned HTTP {resp.status_code} for {rf.rel_path}"
-                                )
-                            async for block in resp.aiter_bytes(STREAM_BLOCK_SIZE):
+        stage_root = self.config.temp_dir / f"bundle_{job_id}_{uuid.uuid4().hex[:8]}"
+        staged_rclone: dict[int, Path] = {}
+        try:
+            if len(rclone_items) >= 2:
+                staged_rclone = await self._stage_rclone_bundle_files(
+                    job_id, rclone_items, stage_root
+                )
+
+            bundle_hasher = hashlib.sha256()
+            total_written = 0
+            with dest_part.open("wb") as out:
+                for entry in entries:
+                    if entry.length == 0:
+                        continue
+                    rf = meta_by_idx[entry.file_idx]
+                    file_hasher = hashlib.sha256()
+                    file_written = 0
+
+                    if entry.file_idx in staged_rclone:
+                        with staged_rclone[entry.file_idx].open("rb") as src:
+                            while True:
+                                block = src.read(STREAM_BLOCK_SIZE)
                                 if not block:
-                                    continue
+                                    break
                                 out.write(block)
                                 bundle_hasher.update(block)
                                 file_hasher.update(block)
                                 file_written += len(block)
-                    except (PermanentFetchError, TransientFetchError, asyncio.CancelledError):
-                        raise
-                    except httpx.HTTPError as exc:
-                        raise TransientFetchError(f"HTTP error for {rf.rel_path}: {exc}") from exc
+                    elif rf.backend == "rclone":
+                        assert rf.rclone_spec is not None
+                        cmd = [
+                            self.config.rclone_bin,
+                            "cat",
+                            *rf.rclone_extra_args,
+                            rf.rclone_spec,
+                        ]
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                        )
+                        assert proc.stdout is not None and proc.stderr is not None
+                        while True:
+                            block = await proc.stdout.read(STREAM_BLOCK_SIZE)
+                            if not block:
+                                break
+                            out.write(block)
+                            bundle_hasher.update(block)
+                            file_hasher.update(block)
+                            file_written += len(block)
+                        stderr_bytes = await proc.stderr.read()
+                        rc = await proc.wait()
+                        if rc != 0:
+                            raise TransientFetchError(
+                                f"rclone cat failed for bundle file {rf.rel_path}: "
+                                f"{stderr_bytes.decode(errors='replace').strip()}"
+                            )
+                    else:
+                        assert rf.url is not None
+                        try:
+                            async with self.http_client.stream(
+                                "GET", rf.url, headers=dict(rf.headers), follow_redirects=True
+                            ) as resp:
+                                if resp.status_code in (401, 403, 404, 410):
+                                    raise PermanentFetchError(
+                                        f"Origin returned HTTP {resp.status_code} for {rf.rel_path}"
+                                    )
+                                if resp.status_code >= 400:
+                                    raise TransientFetchError(
+                                        f"Origin returned HTTP {resp.status_code} for {rf.rel_path}"
+                                    )
+                                async for block in resp.aiter_bytes(STREAM_BLOCK_SIZE):
+                                    if not block:
+                                        continue
+                                    out.write(block)
+                                    bundle_hasher.update(block)
+                                    file_hasher.update(block)
+                                    file_written += len(block)
+                        except (PermanentFetchError, TransientFetchError, asyncio.CancelledError):
+                            raise
+                        except httpx.HTTPError as exc:
+                            raise TransientFetchError(f"HTTP error for {rf.rel_path}: {exc}") from exc
 
-                if file_written != entry.length:
-                    raise TransientFetchError(
-                        f"Bundle file size mismatch for {rf.rel_path}: expected {entry.length}, got {file_written}"
-                    )
-                if rf.sha256 and file_hasher.hexdigest().lower() != rf.sha256.lower():
-                    raise TransientFetchError(f"Bundle file SHA-256 mismatch for {rf.rel_path}")
-                total_written += file_written
+                    if file_written != entry.length:
+                        raise TransientFetchError(
+                            f"Bundle file size mismatch for {rf.rel_path}: expected {entry.length}, got {file_written}"
+                        )
+                    if rf.sha256 and file_hasher.hexdigest().lower() != rf.sha256.lower():
+                        raise TransientFetchError(f"Bundle file SHA-256 mismatch for {rf.rel_path}")
+                    total_written += file_written
 
-        if total_written != expected_total:
-            raise TransientFetchError(
-                f"Bundle total mismatch: expected {expected_total}, got {total_written}"
-            )
-        return bundle_hasher.hexdigest()
+            if total_written != expected_total:
+                raise TransientFetchError(
+                    f"Bundle total mismatch: expected {expected_total}, got {total_written}"
+                )
+            return bundle_hasher.hexdigest()
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
 
     async def stream_non_range_file(
         self,
