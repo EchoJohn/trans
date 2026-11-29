@@ -124,6 +124,7 @@ def run(
         port=cfg.port,
         ssl_certfile=ssl_certfile,
         ssl_keyfile=ssl_keyfile,
+        timeout_keep_alive=60,
         log_level=log_level.lower(),
     )
 

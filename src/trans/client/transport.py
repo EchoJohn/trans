@@ -182,6 +182,8 @@ class DirectHTTPSTransport(RelayTransport):
             limits = httpx.Limits(
                 max_connections=max(16, config.concurrency * 2 + 4),
                 max_keepalive_connections=max(8, config.concurrency + 2),
+                # Retire idle keep-alive sockets before uvicorn's 5s default timeout_keep_alive
+                keepalive_expiry=3.5,
             )
             if config.tls_fingerprint:
                 expected_fp = normalize_fingerprint(config.tls_fingerprint)
@@ -225,30 +227,63 @@ class DirectHTTPSTransport(RelayTransport):
             pass
         raise TransportError(f"{context} failed (HTTP {resp.status_code}): {detail}")
 
+    async def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        max_retries: int = 6,
+        **kwargs: object,
+    ) -> httpx.Response:
+        """Send a control HTTP request with automatic retry on transient disconnects / keep-alive drops."""
+        retryable = (
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+            httpx.PoolTimeout,
+            OSError,
+        )
+        for attempt in range(1, max_retries + 1):
+            try:
+                return await self._client.request(method, url, **kwargs)
+            except ssl.SSLError:
+                raise
+            except retryable as exc:
+                if attempt >= max_retries:
+                    raise TransportError(
+                        f"{method} {url} failed after {max_retries} attempts: {exc}"
+                    ) from exc
+                await asyncio.sleep(min(8.0, 0.4 * (2 ** (attempt - 1))))
+        raise AssertionError("unreachable")
+
     async def health(self) -> HealthResponse:
-        resp = await self._client.get("/health")
+        resp = await self._request_with_retry("GET", "/health")
         self._check_error(resp, "GET /health")
         return HealthResponse.model_validate(resp.json())
 
     async def create_job(self, req: CreateJobRequest) -> JobSummary:
-        resp = await self._client.post("/jobs", json=req.model_dump(mode="json"))
+        resp = await self._request_with_retry(
+            "POST", "/jobs", json=req.model_dump(mode="json")
+        )
         self._check_error(resp, "POST /jobs")
         return JobSummary.model_validate(resp.json())
 
     async def list_jobs(self) -> list[JobSummary]:
-        resp = await self._client.get("/jobs")
+        resp = await self._request_with_retry("GET", "/jobs")
         self._check_error(resp, "GET /jobs")
         return [JobSummary.model_validate(item) for item in resp.json()]
 
     async def get_job(self, job_id: str) -> JobSummary:
-        resp = await self._client.get(f"/jobs/{job_id}")
+        resp = await self._request_with_retry("GET", f"/jobs/{job_id}")
         self._check_error(resp, f"GET /jobs/{job_id}")
         return JobSummary.model_validate(resp.json())
 
     async def wait_manifest(self, job_id: str, timeout: float = 300.0) -> Manifest:
         deadline = time.monotonic() + timeout
         while True:
-            resp = await self._client.get(f"/jobs/{job_id}/manifest")
+            resp = await self._request_with_retry("GET", f"/jobs/{job_id}/manifest")
             if resp.status_code == 200:
                 return Manifest.model_validate(resp.json())
             if resp.status_code == 202:
@@ -266,7 +301,7 @@ class DirectHTTPSTransport(RelayTransport):
             self._check_error(resp, f"GET /jobs/{job_id}/manifest")
 
     async def cancel_job(self, job_id: str) -> None:
-        resp = await self._client.delete(f"/jobs/{job_id}")
+        resp = await self._request_with_retry("DELETE", f"/jobs/{job_id}")
         self._check_error(resp, f"DELETE /jobs/{job_id}")
 
     async def download_chunk_to_file(
@@ -282,7 +317,7 @@ class DirectHTTPSTransport(RelayTransport):
         """Download a chunk to dest_path, resuming with HTTP Range if partial bytes exist."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         url = f"/chunks/{job_id}/{file_idx}/{chunk_idx}"
-        max_network_retries = 8
+        max_network_retries = 20
         network_errors = 0
 
         while True:
@@ -295,6 +330,7 @@ class DirectHTTPSTransport(RelayTransport):
             if existing > 0 and expected_length > 0:
                 headers["Range"] = f"bytes={existing}-"
 
+            bytes_this_attempt = 0
             try:
                 async with self._client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code == 425:
@@ -331,6 +367,7 @@ class DirectHTTPSTransport(RelayTransport):
                             if not blk:
                                 continue
                             f.write(blk)
+                            bytes_this_attempt += len(blk)
                             if on_bytes:
                                 on_bytes(len(blk))
 
@@ -339,33 +376,40 @@ class DirectHTTPSTransport(RelayTransport):
                         return server_sha
 
                     # Short read (connection dropped mid-chunk) -> loop and resume with Range!
-                    network_errors += 1
+                    if bytes_this_attempt > 0:
+                        network_errors = 0
+                    else:
+                        network_errors += 1
                     if network_errors > max_network_retries:
                         raise TransportError(
                             f"Chunk {job_id}/{file_idx}/{chunk_idx} incomplete after retries "
                             f"({final_size}/{expected_length} bytes)"
                         )
-                    await asyncio.sleep(min(10.0, 0.5 * network_errors))
+                    await asyncio.sleep(min(10.0, 0.5 * max(1, network_errors)))
 
-            except (ChunkAlreadyAckedError, JobFailedOnAgentError, TransportError):
+            except (ChunkAlreadyAckedError, JobFailedOnAgentError, TransportError, ssl.SSLError):
                 raise
             except (httpx.HTTPError, OSError) as exc:
-                network_errors += 1
+                if bytes_this_attempt > 0:
+                    network_errors = 0
+                else:
+                    network_errors += 1
                 if network_errors > max_network_retries:
                     raise TransportError(
                         f"Network error downloading {url} after {max_network_retries} retries: {exc}"
                     ) from exc
-                await asyncio.sleep(min(10.0, 0.5 * network_errors))
+                await asyncio.sleep(min(10.0, 0.5 * max(1, network_errors)))
 
     async def ack_chunk(self, job_id: str, file_idx: int, chunk_idx: int) -> bool:
-        resp = await self._client.post(f"/chunks/{job_id}/{file_idx}/{chunk_idx}/ack")
+        resp = await self._request_with_retry("POST", f"/chunks/{job_id}/{file_idx}/{chunk_idx}/ack")
         if resp.status_code == 404:
             return False
         self._check_error(resp, f"POST /chunks/{job_id}/{file_idx}/{chunk_idx}/ack")
         return bool(resp.json().get("job_completed", False))
 
     async def nack_chunk(self, job_id: str, file_idx: int, chunk_idx: int, reason: str) -> None:
-        resp = await self._client.post(
+        resp = await self._request_with_retry(
+            "POST",
             f"/chunks/{job_id}/{file_idx}/{chunk_idx}/nack",
             json=ChunkNackRequest(reason=reason).model_dump(),
         )

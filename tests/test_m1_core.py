@@ -38,11 +38,12 @@ async def test_m1_range_file_exceeding_disk_budget(tmp_path: Path, origin_server
         nonlocal max_observed_buffer_bytes
         while not stop_monitor.is_set():
             if agent_cfg.buffer_dir.exists():
-                total = sum(
-                    p.stat().st_size
-                    for p in agent_cfg.buffer_dir.rglob("*.bin")
-                    if p.exists()
-                )
+                total = 0
+                for p in agent_cfg.buffer_dir.rglob("*.bin"):
+                    try:
+                        total += p.stat().st_size
+                    except FileNotFoundError:
+                        pass
                 max_observed_buffer_bytes = max(max_observed_buffer_bytes, total)
             await asyncio.sleep(0.01)
 
@@ -368,3 +369,26 @@ async def test_m1_flaky_origin_retry_and_gc_stalled(tmp_path: Path, origin_serve
         await transport.aclose()
         store.close()
         agent_srv.stop()
+
+
+async def test_m1_control_requests_retry_on_remote_protocol_error() -> None:
+    """Control endpoints (health, ack, etc.) retry automatically on RemoteProtocolError."""
+    attempts = 0
+
+    class FlakyClient:
+        async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(200, json={"acked": True, "job_completed": False})
+
+        async def aclose(self) -> None:
+            pass
+
+    cfg = ClientConfig(server_url="https://127.0.0.1:8443", token="t")
+    transport = DirectHTTPSTransport(cfg, http_client=FlakyClient())  # type: ignore[arg-type]
+    completed = await transport.ack_chunk("job1", 0, 0)
+    assert completed is False
+    assert attempts == 3
+
