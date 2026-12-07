@@ -372,15 +372,17 @@ async def test_m1_flaky_origin_retry_and_gc_stalled(tmp_path: Path, origin_serve
 
 
 async def test_m1_control_requests_retry_on_remote_protocol_error() -> None:
-    """Control endpoints (health, ack, etc.) retry automatically on RemoteProtocolError."""
+    """Control endpoints (health, ack, etc.) retry automatically on RemoteProtocolError and ConnectTimeout."""
     attempts = 0
 
     class FlakyClient:
         async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
             nonlocal attempts
             attempts += 1
-            if attempts < 3:
+            if attempts == 1:
                 raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            if attempts == 2:
+                raise httpx.ConnectTimeout("timed out")
             return httpx.Response(200, json={"acked": True, "job_completed": False})
 
         async def aclose(self) -> None:

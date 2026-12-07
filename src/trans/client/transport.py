@@ -227,6 +227,17 @@ class DirectHTTPSTransport(RelayTransport):
             pass
         raise TransportError(f"{context} failed (HTTP {resp.status_code}): {detail}")
 
+    @staticmethod
+    def _is_ssl_error(exc: BaseException) -> bool:
+        cur: BaseException | None = exc
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, ssl.SSLError):
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
+
     async def _request_with_retry(
         self,
         method: str,
@@ -235,14 +246,11 @@ class DirectHTTPSTransport(RelayTransport):
         max_retries: int = 6,
         **kwargs: object,
     ) -> httpx.Response:
-        """Send a control HTTP request with automatic retry on transient disconnects / keep-alive drops."""
+        """Send a control HTTP request with automatic retry on transient disconnects / timeouts."""
         retryable = (
             httpx.RemoteProtocolError,
-            httpx.ReadError,
-            httpx.WriteError,
-            httpx.ConnectError,
-            httpx.ReadTimeout,
-            httpx.PoolTimeout,
+            httpx.NetworkError,
+            httpx.TimeoutException,
             OSError,
         )
         for attempt in range(1, max_retries + 1):
@@ -251,6 +259,8 @@ class DirectHTTPSTransport(RelayTransport):
             except ssl.SSLError:
                 raise
             except retryable as exc:
+                if self._is_ssl_error(exc):
+                    raise
                 if attempt >= max_retries:
                     raise TransportError(
                         f"{method} {url} failed after {max_retries} attempts: {exc}"
