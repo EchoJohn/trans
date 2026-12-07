@@ -50,13 +50,18 @@ class HttpResolver(BaseResolver):
         final_url = uri
         headers = httpx.Headers()
 
-        # 1. Try HEAD first
+        # 1. Try HEAD first (request uncompressed representation so Content-Length matches file bytes)
         try:
-            resp = await http_client.head(uri, follow_redirects=True)
+            resp = await http_client.head(
+                uri,
+                headers={"Accept-Encoding": "identity"},
+                follow_redirects=True,
+            )
             if resp.status_code < 400:
                 headers = resp.headers
                 final_url = str(resp.url)
-                if "content-length" in headers:
+                ce = headers.get("content-encoding", "").lower()
+                if "content-length" in headers and ce in ("", "identity"):
                     try:
                         size = int(headers["content-length"])
                     except ValueError:
@@ -73,7 +78,7 @@ class HttpResolver(BaseResolver):
                 async with http_client.stream(
                     "GET",
                     final_url,
-                    headers={"Range": "bytes=0-0"},
+                    headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
                     follow_redirects=True,
                 ) as resp:
                     if resp.status_code == 206:

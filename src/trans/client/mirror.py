@@ -47,7 +47,7 @@ async def try_download_hf_file_from_mirror(
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
             follow_redirects=True,
         ) as client:
-            async with client.stream("GET", url) as resp:
+            async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as resp:
                 if resp.status_code != 200:
                     return False
                 hasher = hashlib.sha256()

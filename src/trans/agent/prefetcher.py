@@ -133,6 +133,7 @@ class Prefetcher:
     ) -> str:
         assert rf.url is not None
         headers = dict(rf.headers)
+        headers["Accept-Encoding"] = "identity"
         end = offset + length - 1
         headers["Range"] = f"bytes={offset}-{end}"
 
@@ -414,8 +415,10 @@ class Prefetcher:
                     else:
                         assert rf.url is not None
                         try:
+                            req_headers = dict(rf.headers)
+                            req_headers["Accept-Encoding"] = "identity"
                             async with self.http_client.stream(
-                                "GET", rf.url, headers=dict(rf.headers), follow_redirects=True
+                                "GET", rf.url, headers=req_headers, follow_redirects=True
                             ) as resp:
                                 if resp.status_code in (401, 403, 404, 410):
                                     raise PermanentFetchError(
@@ -479,8 +482,10 @@ class Prefetcher:
 
             active_chunk_idx: int | None = None
             try:
+                req_headers = dict(rf.headers)
+                req_headers["Accept-Encoding"] = "identity"
                 async with self.http_client.stream(
-                    "GET", rf.url, headers=dict(rf.headers), follow_redirects=True
+                    "GET", rf.url, headers=req_headers, follow_redirects=True
                 ) as resp:
                     if resp.status_code in (401, 403, 404, 410):
                         raise PermanentFetchError(
